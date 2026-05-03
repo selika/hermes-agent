@@ -2984,6 +2984,41 @@ class GatewayRunner:
         if not user_id:
             return False
 
+        # Strict per-platform group allowlist (opt-in, OC `groupPolicy: allowlist`
+        # equivalent). Distinct from *_GROUP_ALLOWED_USERS, which OR-adds
+        # authorization for a chat_id; this OVERRIDES — group/forum messages
+        # whose chat_id is not on the list are denied even if the sender is on
+        # the user-allowlist or in pairing_store. Enabled by *presence* of the
+        # env var (so unset preserves legacy behavior).
+        #   var unset             → off (no-op)
+        #   var=""                → on, deny every group
+        #   var="-100xxx,-100yyy" → on, allow only listed chat_ids
+        #   var="*"               → on, allow all groups (escape hatch)
+        # DM is never affected.
+        if source.chat_type in {"group", "forum"}:
+            _strict_group_env = {
+                Platform.TELEGRAM: "TELEGRAM_GROUP_ALLOWLIST",
+                Platform.QQBOT: "QQ_GROUP_ALLOWLIST",
+                Platform.SLACK: "SLACK_GROUP_ALLOWLIST",
+                Platform.MATRIX: "MATRIX_GROUP_ALLOWLIST",
+            }.get(source.platform)
+            if _strict_group_env and _strict_group_env in os.environ:
+                _strict_raw = os.environ[_strict_group_env].strip()
+                if _strict_raw != "*":
+                    _allowed_chats = {
+                        cid.strip() for cid in _strict_raw.split(",") if cid.strip()
+                    }
+                    if not source.chat_id or source.chat_id not in _allowed_chats:
+                        logger.warning(
+                            "[strict-group-allowlist] denied group msg "
+                            "platform=%s chat_id=%s user_id=%s var=%s",
+                            source.platform.value if source.platform else "?",
+                            source.chat_id,
+                            user_id,
+                            _strict_group_env,
+                        )
+                        return False
+
         platform_env_map = {
             Platform.TELEGRAM: "TELEGRAM_ALLOWED_USERS",
             Platform.DISCORD: "DISCORD_ALLOWED_USERS",
