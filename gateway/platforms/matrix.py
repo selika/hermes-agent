@@ -251,6 +251,14 @@ class MatrixAdapter(BasePlatformAdapter):
         self._require_mention: bool = os.getenv(
             "MATRIX_REQUIRE_MENTION", "true"
         ).lower() not in ("false", "0", "no")
+        # MATRIX_STRICT_MENTION: when true, _is_bot_mentioned() accepts only
+        # MSC3952 m.mentions.user_ids (signal #1) or matrix.to/#/@user pill in
+        # formatted_body (signal #4). Substring / localpart fallbacks are
+        # skipped — prevents quoted "@user:server" literals in a message body
+        # from triggering unintended agents in multi-agent rooms.
+        self._strict_mention: bool = os.getenv(
+            "MATRIX_STRICT_MENTION", "false"
+        ).lower() in ("true", "1", "yes", "on")
         free_rooms_raw = os.getenv("MATRIX_FREE_RESPONSE_ROOMS", "")
         self._free_rooms: Set[str] = {
             r.strip() for r in free_rooms_raw.split(",") if r.strip()
@@ -753,6 +761,17 @@ class MatrixAdapter(BasePlatformAdapter):
                 if reply_to and "m.in_reply_to" not in relates_to:
                     relates_to["m.in_reply_to"] = {"event_id": reply_to}
                 msg_content["m.relates_to"] = relates_to
+
+            # MSC3952: populate m.mentions.user_ids from @user:server / matrix.to
+            # links in the outgoing body so receiving bots in strict-mention mode
+            # get triggered. Caller-supplied m.mentions wins (don't override).
+            if "m.mentions" not in msg_content:
+                extracted = self._extract_mentions(
+                    msg_content.get("body", ""),
+                    msg_content.get("formatted_body", ""),
+                )
+                if extracted:
+                    msg_content["m.mentions"] = {"user_ids": extracted}
 
             try:
                 event_id = await asyncio.wait_for(
@@ -1976,6 +1995,31 @@ class MatrixAdapter(BasePlatformAdapter):
     # Mention detection helpers
     # ------------------------------------------------------------------
 
+    _MENTION_BODY_PATTERN = re.compile(r"@[A-Za-z0-9._=\-/+]+:[A-Za-z0-9.\-]+")
+    _MENTION_LINK_PATTERN = re.compile(
+        r"matrix\.to/#/(@[A-Za-z0-9._=\-/+]+:[A-Za-z0-9.\-]+)"
+    )
+
+    def _extract_mentions(
+        self, body: str, formatted_body: Optional[str] = None
+    ) -> list:
+        """Parse @user:server literals + matrix.to/#/@user pills from outgoing
+        message text so receiving bots in MATRIX_STRICT_MENTION mode get
+        triggered correctly. Self-mentions are dropped.
+
+        MSC3952 compliance: the receiver shouldn't have to substring-match the
+        body to know who the sender meant. We populate m.mentions.user_ids on
+        send so the receiver can rely on the authoritative signal.
+        """
+        mentions: set = set()
+        if body:
+            mentions.update(self._MENTION_BODY_PATTERN.findall(body))
+        if formatted_body:
+            mentions.update(self._MENTION_LINK_PATTERN.findall(formatted_body))
+        if self._user_id:
+            mentions.discard(self._user_id)
+        return sorted(mentions)
+
     def _is_bot_mentioned(
         self,
         body: str,
@@ -1991,21 +2035,29 @@ class MatrixAdapter(BasePlatformAdapter):
         only render mention "pills" in ``formatted_body`` or use display
         names).
         """
-        # m.mentions.user_ids — authoritative per MSC3952 / Matrix v1.7.
+        # Signal #1: m.mentions.user_ids — authoritative per MSC3952 / Matrix v1.7.
         if mention_user_ids and self._user_id and self._user_id in mention_user_ids:
             return True
+        # Signal #4: matrix.to/#/@user pill in formatted_body — real rich mention.
+        if formatted_body and self._user_id:
+            if f"matrix.to/#/{self._user_id}" in formatted_body:
+                return True
+        # MATRIX_STRICT_MENTION=true: skip substring/localpart fallbacks.
+        # Quoting "@user:server" or the bare localpart in a message body must
+        # not trigger that user's bot — only signals #1 / #4 above count.
+        if self._strict_mention:
+            return False
         if not body and not formatted_body:
             return False
+        # Signal #2: full @user:server substring in body (legacy fallback).
         if self._user_id and self._user_id in body:
             return True
+        # Signal #3: bare localpart word-boundary match (looser legacy fallback).
         if self._user_id and ":" in self._user_id:
             localpart = self._user_id.split(":")[0].lstrip("@")
             if localpart and re.search(
                 r"\b" + re.escape(localpart) + r"\b", body, re.IGNORECASE
             ):
-                return True
-        if formatted_body and self._user_id:
-            if f"matrix.to/#/{self._user_id}" in formatted_body:
                 return True
         return False
 

@@ -150,6 +150,76 @@ class TestIsBotMentioned:
         )
 
 
+class TestIsBotMentionedStrict:
+    """MATRIX_STRICT_MENTION=true: only m.mentions.user_ids and matrix.to pill
+    count. Substring/localpart fallbacks are skipped to prevent quoted
+    @user:server literals in a multi-agent room from triggering bots."""
+
+    def setup_method(self):
+        self.adapter = _make_adapter()
+        self.adapter._strict_mention = True
+
+    def test_strict_skips_full_user_id_substring(self):
+        assert not self.adapter._is_bot_mentioned("hey @hermes:example.org help")
+
+    def test_strict_skips_localpart_word(self):
+        assert not self.adapter._is_bot_mentioned("hermes can you help?")
+
+    def test_strict_accepts_m_mentions(self):
+        assert self.adapter._is_bot_mentioned(
+            "please reply",
+            mention_user_ids=["@hermes:example.org"],
+        )
+
+    def test_strict_accepts_matrix_to_pill(self):
+        html = '<a href="https://matrix.to/#/@hermes:example.org">Hermes</a> help'
+        assert self.adapter._is_bot_mentioned("Hermes help", html)
+
+    def test_strict_rejects_other_users_m_mentions(self):
+        assert not self.adapter._is_bot_mentioned(
+            "hey @hermes:example.org help",
+            mention_user_ids=["@alice:example.org"],
+        )
+
+
+class TestExtractMentions:
+    """Send-side helper: parse @user:server + matrix.to pills from outgoing
+    text so receiving bots in strict mode see authoritative m.mentions."""
+
+    def setup_method(self):
+        self.adapter = _make_adapter()
+
+    def test_extract_from_body(self):
+        out = self.adapter._extract_mentions("@alice:example.org and @bob:example.org")
+        assert out == ["@alice:example.org", "@bob:example.org"]
+
+    def test_extract_from_formatted_body(self):
+        html = (
+            '<a href="https://matrix.to/#/@alice:example.org">Alice</a> hi '
+            '<a href="https://matrix.to/#/@bob:example.org">Bob</a>'
+        )
+        out = self.adapter._extract_mentions("Alice hi Bob", html)
+        assert out == ["@alice:example.org", "@bob:example.org"]
+
+    def test_extract_drops_self_mention(self):
+        out = self.adapter._extract_mentions(
+            "I am @hermes:example.org and @alice:example.org is here"
+        )
+        assert out == ["@alice:example.org"]
+
+    def test_extract_dedupes_across_body_and_html(self):
+        html = '<a href="https://matrix.to/#/@alice:example.org">Alice</a>'
+        out = self.adapter._extract_mentions("ping @alice:example.org", html)
+        assert out == ["@alice:example.org"]
+
+    def test_extract_empty_inputs(self):
+        assert self.adapter._extract_mentions("") == []
+        assert self.adapter._extract_mentions("", "") == []
+
+    def test_extract_no_mentions(self):
+        assert self.adapter._extract_mentions("hello world, no pings here") == []
+
+
 class TestStripMention:
     def setup_method(self):
         self.adapter = _make_adapter()
@@ -354,6 +424,59 @@ async def test_require_mention_bot_participated_thread(monkeypatch):
     adapter._threads.mark("$thread1")
 
     event = _make_event("hello without mention", thread_id="$thread1")
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_substring_in_body_ignored(monkeypatch):
+    """Reproduces the 2026-05-01 cascade bug: PM reply body lists
+    @yucheng:nature.edu.kg as a literal string but m.mentions is empty.
+    Strict mode must NOT trigger yucheng's bot."""
+    monkeypatch.setenv("MATRIX_STRICT_MENTION", "true")
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    # Body quotes @hermes:example.org but m.mentions is null (legacy client
+    # behavior) — strict mode treats this as no real mention.
+    event = _make_event("invitees: @hermes:example.org @alice:example.org")
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_m_mentions_triggers(monkeypatch):
+    """Strict mode: real MSC3952 m.mentions still triggers."""
+    monkeypatch.setenv("MATRIX_STRICT_MENTION", "true")
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    event = _make_event(
+        "please reply",
+        mention_user_ids=["@hermes:example.org"],
+    )
+
+    await adapter._on_room_message(event)
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_matrix_to_pill_triggers(monkeypatch):
+    """Strict mode: real matrix.to pill in formatted_body still triggers."""
+    monkeypatch.setenv("MATRIX_STRICT_MENTION", "true")
+    monkeypatch.delenv("MATRIX_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("MATRIX_FREE_RESPONSE_ROOMS", raising=False)
+    monkeypatch.setenv("MATRIX_AUTO_THREAD", "false")
+
+    adapter = _make_adapter()
+    formatted = '<a href="https://matrix.to/#/@hermes:example.org">Hermes</a> help'
+    event = _make_event("Hermes help", formatted_body=formatted)
 
     await adapter._on_room_message(event)
     adapter.handle_message.assert_awaited_once()
